@@ -39,7 +39,12 @@ class ScriptFunction(Function):
         )
 
         context = llm_context.context if llm_context else None
-        result = await script.async_run(run_variables=arguments, context=context)
+        # _function_result is the script's output: a caller must not preset it,
+        # or the model could fake the script's result
+        run_variables = {
+            key: value for key, value in arguments.items() if key != "_function_result"
+        }
+        result = await script.async_run(run_variables=run_variables, context=context)
         if result is None:
             return "Success"
         return result.variables.get("_function_result", "Success")
