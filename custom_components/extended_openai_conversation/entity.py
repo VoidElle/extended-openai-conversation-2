@@ -151,9 +151,8 @@ _GENERIC_TOOL_ERROR_MESSAGES = {
     ),
 }
 
-# Reserved function argument: the reply the model wants spoken once the call
-# succeeds. When every tool call of a turn carries one and none fails, it is
-# used as the final answer and the follow-up request to the LLM is skipped.
+# Optional tool argument: a reply written by the model that can be used
+# directly, skipping the follow-up request.
 FINAL_RESPONSE_ARG = "final_response"
 
 
@@ -170,24 +169,30 @@ def _get_final_response(tool_input: llm.ToolInput) -> str | None:
 
 def _declares_final_response(function_tool: dict[str, Any]) -> bool:
     """Return True if the function's spec opts into the final_response argument."""
-    properties = function_tool["spec"].get("parameters", {}).get("properties", {})
+    properties = (function_tool["spec"].get("parameters") or {}).get("properties")
     return isinstance(properties, dict) and FINAL_RESPONSE_ARG in properties
 
 
-def _result_succeeded(result: Any) -> bool:
-    """Return True only if a function result positively reports success.
+def _reports_success(result: Any) -> bool:
+    """Return True if a result is a dict with "success": True and no error."""
+    return (
+        isinstance(result, dict)
+        and result.get("success") is True
+        and "error" not in result
+    )
 
-    The absence of an error is not enough: an empty execute_services list, a
-    delayed call ("Scheduled") or a free-form result does not prove that
-    anything ran. Native service calls report {"success": True} per call and
-    MCP tool results carry "is_error": False.
-    """
-    if isinstance(result, list):
-        return bool(result) and all(_result_succeeded(item) for item in result)
-    if isinstance(result, dict):
-        if "error" in result:
-            return False
-        return result.get("success") is True or result.get("is_error") is False
+
+def _result_succeeded(function_type: str, result: Any) -> bool:
+    """Return True only if a function result explicitly reports success."""
+    # Native service calls return {"success": True} per call; an empty list
+    # means nothing ran. A script can set _function_result to
+    # {"success": True}. Other types (MCP included) have no success flag
+    # that proves the operation worked, and delayed calls only return
+    # "Scheduled", so they never qualify.
+    if function_type == "native" and isinstance(result, list):
+        return bool(result) and all(_reports_success(item) for item in result)
+    if function_type == "script":
+        return _reports_success(result)
     return False
 
 
@@ -1303,10 +1308,10 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             if pending_tool_calls:
                 _LOGGER.info("Response Tool Calls %s", pending_tool_calls)
 
-            # Execute custom functions. Collect the replies the model wrote in
-            # advance; they stand in for the follow-up request only if every
-            # call opted in, carries one and succeeds. Never with structured
-            # output: a pre-written reply would bypass the schema.
+            # Execute the tool calls. If every call has a final_response and
+            # succeeds, those replies become the answer and the follow-up
+            # request is skipped. Disabled for structured output, which the
+            # replies would bypass.
             final_responses: list[str] = []
             use_final_responses = bool(pending_tool_calls) and structure is None
             for tool_input in pending_tool_calls:
@@ -1363,8 +1368,8 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
 
             if use_final_responses:
                 _LOGGER.debug(
-                    "All tool calls succeeded with a final_response; "
-                    "skipping the follow-up request"
+                    "All tool calls succeeded with a final_response. "
+                    "Skipping the follow-up request"
                 )
                 chat_log.async_add_assistant_content_without_tools(
                     conversation.AssistantContent(
@@ -1581,8 +1586,11 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 False,
             )
         if FINAL_RESPONSE_ARG in arguments and _declares_final_response(function_tool):
-            # Reserved for the conversation loop; never pass it to functions
-            arguments = {k: v for k, v in arguments.items() if k != FINAL_RESPONSE_ARG}
+            # Not passed to functions that declare it. Remove it from a copy:
+            # tool_args is also the chat log's record of the call, and the
+            # caller reads final_response from it after execution.
+            arguments = arguments.copy()
+            arguments.pop(FINAL_RESPONSE_ARG)
         function_config = function_tool["function"]
         if function_config["type"] in CONTEXT_MANAGEMENT_FUNCTION_NAMES:
             function_config = {
@@ -1682,7 +1690,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     data=result_data,
                 ),
                 media_parts,
-                _result_succeeded(result),
+                _result_succeeded(function_config["type"], result),
             )
         except Exception as err:  # pylint: disable=broad-except
             return (

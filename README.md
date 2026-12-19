@@ -335,6 +335,12 @@ the default `get_attributes` template. The exact entity list follows `mode`:
 `deny_pattern` is always an independent hard deny matched against the complete
 entity ID. It does not follow or invert with `mode`. Use a regular expression to specify what entities to match. Entities can still be manually specified in the main prompt
 
+`blocking` is optional configuration for `execute_service`. When `true`, each
+service call waits for the service to finish before the next one starts.
+Defaults to `false`, which only dispatches the call. Home Assistant applies no
+timeout to blocking calls, so a long-running service, such as a long script,
+delays the reply.
+
 #### Specification (Spec)
 
 Specification is a
@@ -361,29 +367,57 @@ Reserved Parameters:
           type: integer
           minimum: 0
     ```
-- `final_response`: The reply to give the user once the function succeeds,
-  written by the model in the same call. It only takes effect on functions
-  whose spec declares it. When every tool call in a turn carries one and every
-  result explicitly reports success, it becomes the final answer and the
-  follow-up request to the LLM is skipped, which saves a full round trip
-  (tokens and latency) on simple commands like turning off a light. Explicit
-  success means `{"success": true}` for each native service call, or
-  `is_error: false` for an MCP tool. In every other case the model is asked as
-  usual: a failed call, an empty `list`, a `delay` (the call is only
-  scheduled), a result without a success flag, or an AI Task with structured
-  output. The argument is never passed to a function that declares it.
-  A script function returns `Success` by default, which is not explicit
-  success: to opt one in, set `_function_result` to `{success: true}`.
-  Only add it to functions whose result the model does not need to read, such
-  as `execute_services`: the model writes the reply before it sees the result.
-  Service calls are dispatched without waiting for them to finish, so success
-  means Home Assistant accepted the call; the follow-up request would see the
-  same result.
-  - ```yaml
-    final_response:
-      type: string
-      description: Short reply for the user, written as if the action already succeeded
-    ```
+- `final_response`: Optional reply written by the model in the same call, used
+  to skip the follow-up request. See [Final response](#final-response).
+
+#### Final response
+
+Normally, after a function runs, the result is sent back to the LLM in a
+follow-up request so it can write the reply. With `final_response`, the model
+writes the reply together with the tool call. If the call succeeds, that reply
+is used directly and the follow-up request is skipped, which saves a full
+round trip (tokens and latency) on simple commands like turning off a light.
+
+##### Configuration
+
+Add `final_response` to the spec parameters of the functions that should
+support it. Only use it for functions whose result the model does not need to
+read, such as `execute_services`, because the model writes the reply before it
+sees the result.
+
+```yaml
+final_response:
+  type: string
+  description: Short reply for the user
+```
+
+The argument is removed before the function runs.
+
+##### When the reply is used
+
+The reply is used only if all of the following are true. Otherwise the
+follow-up request is made as usual, so the model can read the results.
+
+- Every tool call in the turn includes `final_response`, and every called
+  function declares it in its spec.
+- Every result explicitly reports success:
+  - `execute_service` (native): each service call returns `{"success": true}`.
+    An empty `list` does not count.
+  - Script functions: the script sets `_function_result` to `{success: true}`.
+    The default `Success` result does not count. Set it as the last step:
+    a later `stop`, failed `condition` or step with `continue_on_error` does
+    not clear it.
+- The request is not an AI Task with structured output.
+
+##### Limitations
+
+- Other function types, including MCP, never qualify: their results do not
+  prove that the requested operation succeeded. The same applies to the native
+  `execute_service_single`.
+- Calls with a `delay` never qualify, because they are only scheduled.
+- Service calls are non-blocking by default, so success means Home Assistant
+  accepted the call, not that it finished. Set `blocking: true` on the
+  `execute_service` function to wait for each call to finish.
 
 ### Skills
 

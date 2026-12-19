@@ -34,6 +34,18 @@ FUNCTION_TOOL = {
     "function": {"type": "native", "name": "execute_service"},
 }
 
+# A script function that has opted into final_response
+SCRIPT_TOOL = {
+    "spec": {
+        "name": "run_script",
+        "parameters": {
+            "type": "object",
+            "properties": {FINAL_RESPONSE_ARG: {"type": "string"}},
+        },
+    },
+    "function": {"type": "script", "sequence": []},
+}
+
 # A function that has not opted into final_response
 PLAIN_TOOL = {
     "spec": {
@@ -72,28 +84,38 @@ def test_declares_final_response():
     assert _declares_final_response(FUNCTION_TOOL) is True
     assert _declares_final_response(PLAIN_TOOL) is False
     assert _declares_final_response({"spec": {"name": "no_parameters"}}) is False
+    assert _declares_final_response({"spec": {"parameters": None}}) is False
+    assert (
+        _declares_final_response({"spec": {"parameters": {"properties": None}}})
+        is False
+    )
 
 
 @pytest.mark.parametrize(
-    ("result", "expected"),
+    ("function_type", "result", "expected"),
     [
-        ([{"success": True}, {"success": True}], True),
-        ([{"success": True}, {"error": "unavailable"}], False),
-        ({"error": "boom"}, False),
-        ({"success": True}, True),
-        ({"success": True, "error": "boom"}, False),
+        ("native", [{"success": True}, {"success": True}], True),
+        ("native", [{"success": True}, {"error": "unavailable"}], False),
+        ("native", [{"success": True, "error": "contradictory"}], False),
         # No explicit success: nothing proves the action ran
-        ([], False),
-        ({}, False),
-        ("Scheduled", False),
-        ("Success", False),
-        (None, False),
-        ({"content": [], "is_error": True}, False),
-        ({"content": [], "is_error": False}, True),
+        ("native", [], False),
+        ("native", [{}], False),
+        ("native", {"success": True}, False),
+        ("native", [[{"success": True}]], False),
+        ("script", {"success": True}, True),
+        ("script", {"success": True, "error": "contradictory"}, False),
+        ("script", "Success", False),
+        ("script", None, False),
+        # Delayed calls run as a composite and only return "Scheduled"
+        ("composite", "Scheduled", False),
+        # MCP is_error only says the tool ran, not that the operation worked
+        ("mcp", {"content": [], "is_error": False}, False),
+        ("mcp", {"success": True}, False),
+        ("template", {"success": True}, False),
     ],
 )
-def test_result_succeeded(result, expected):
-    assert _result_succeeded(result) is expected
+def test_result_succeeded(function_type, result, expected):
+    assert _result_succeeded(function_type, result) is expected
 
 
 def _chunk(
@@ -149,12 +171,9 @@ async def _stream(chunks: list[SimpleNamespace]) -> AsyncIterator[SimpleNamespac
 
 
 def _make_hass() -> MagicMock:
-    """Return a hass mock whose async_create_task really schedules the task.
-
-    ChatLog reads the delta stream in a task created through hass, so a plain
-    MagicMock would never run it and the chat loop would wait forever.
-    """
     hass = MagicMock()
+    # ChatLog reads the stream in a task created through hass: really run it
+
     hass.async_create_task = MagicMock(
         side_effect=lambda target, *args, **kwargs: (
             asyncio.get_running_loop().create_task(target)
@@ -401,3 +420,22 @@ async def test_structured_output_disables_final_response():
 
     assert create.await_count == 2
     assert chat_log.content[-1].content == '{"done": true}'
+
+
+@pytest.mark.parametrize(
+    ("script_result", "follow_up_requests"),
+    [({"success": True}, 1), ("Success", 2)],
+)
+async def test_script_final_response(script_result, follow_up_requests):
+    """A script qualifies only when it sets _function_result to success."""
+    args = {FINAL_RESPONSE_ARG: "Movie mode on."}
+    chat_log, create, execute = await _run(
+        [_tool_call_chunks(args, tool_name="run_script"), _text_chunks("Done.")],
+        script_result,
+        function_tools=[SCRIPT_TOOL],
+    )
+
+    assert create.await_count == follow_up_requests
+    expected = "Movie mode on." if follow_up_requests == 1 else "Done."
+    assert chat_log.content[-1].content == expected
+    assert FINAL_RESPONSE_ARG not in execute.await_args.args[2]
