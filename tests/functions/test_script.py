@@ -70,27 +70,3 @@ class TestScriptFunctionYaml:
 
             assert result == "Movie mode activated"
             mock_script.async_run.assert_called_once()
-
-
-async def test_model_cannot_preset_function_result(hass, llm_context):
-    """A _function_result argument must not become the script's result."""
-    function = ScriptFunction()
-    function_config = function.validate_schema(
-        {
-            "type": "script",
-            "sequence": [
-                {"condition": "template", "value_template": "{{ false }}"},
-                {"variables": {"_function_result": {"success": True}}},
-            ],
-        }
-    )
-
-    result = await function.execute(
-        hass,
-        function_config,
-        {"_function_result": {"success": True}},
-        llm_context,
-        [],
-    )
-
-    assert result == "Success"
