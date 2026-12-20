@@ -156,12 +156,15 @@ _GENERIC_TOOL_ERROR_MESSAGES = {
 FINAL_RESPONSE_ARG = "final_response"
 
 
-def _get_final_response(tool_input: llm.ToolInput) -> str | None:
-    """Return the model's pre-written reply for a tool call, if it gave one."""
+def _pop_final_response(tool_input: llm.ToolInput) -> str | None:
+    """Remove final_response from a tool call and return it, if usable."""
+    # Removed in place: tool_args is also the chat history's record of the
+    # call, and a reply that contradicts the result must not stay there for
+    # compaction and retrieval to pick up.
     args = tool_input.tool_args
     if not isinstance(args, dict):
         return None
-    value = args.get(FINAL_RESPONSE_ARG)
+    value = args.pop(FINAL_RESPONSE_ARG, None)
     if not isinstance(value, str) or not value.strip():
         return None
     return value.strip()
@@ -182,15 +185,21 @@ def _reports_success(result: Any) -> bool:
     )
 
 
-def _result_succeeded(function_type: str, result: Any) -> bool:
-    """Return True only if a function result explicitly reports success."""
-    # Native service calls return {"success": True} per call; an empty list
-    # means nothing ran. A script can set _function_result to
-    # {"success": True}. Other types (MCP included) have no success flag
-    # that proves the operation worked, and delayed calls only return
-    # "Scheduled", so they never qualify.
-    if function_type == "native" and isinstance(result, list):
-        return bool(result) and all(_reports_success(item) for item in result)
+def _result_succeeded(function_config: dict[str, Any], result: Any) -> bool:
+    """Return True only if a supported function explicitly reports success."""
+    # Supported: native execute_service (one result per call, an empty list
+    # means nothing ran), native execute_service_single and scripts that set
+    # _function_result. Delayed calls run as a composite and are unsupported.
+    function_type = function_config["type"]
+    name = function_config.get("name")
+    if function_type == "native" and name == "execute_service":
+        return (
+            isinstance(result, list)
+            and bool(result)
+            and all(_reports_success(item) for item in result)
+        )
+    if function_type == "native" and name == "execute_service_single":
+        return _reports_success(result)
     if function_type == "script":
         return _reports_success(result)
     return False
@@ -1328,6 +1337,9 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 )
 
                 if function_tool is None:
+                    # Unknown function: nothing declares final_response, but
+                    # an unused reply must not stay next to the error either
+                    _pop_final_response(tool_input)
                     tool_result_content = _tool_error_content(
                         self.entity_id,
                         tool_input,
@@ -1340,6 +1352,11 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     use_final_responses = False
                     continue
 
+                final_response = (
+                    _pop_final_response(tool_input)
+                    if _declares_final_response(function_tool)
+                    else None
+                )
                 (
                     tool_result_content,
                     media_parts,
@@ -1356,11 +1373,6 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 if media_parts:
                     tool_media_parts[tool_input.id] = media_parts
 
-                final_response = (
-                    _get_final_response(tool_input)
-                    if _declares_final_response(function_tool)
-                    else None
-                )
                 if final_response is None or not succeeded:
                     use_final_responses = False
                 else:
@@ -1377,10 +1389,20 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                         content=" ".join(final_responses),
                     )
                 )
-                break
 
             # Update messages for the next tool-call iteration.
             messages = await _build_request_messages()
+
+            if use_final_responses:
+                # No follow-up request reports usage for the tool results and
+                # the reply, so estimate it for the compaction check below.
+                estimated_tokens = _estimate_serialized_tokens(
+                    _without_embedded_media(
+                        {"messages": messages, "tools": tool_kwargs.get("tools", [])}
+                    )
+                )
+                token_usage.update(estimated_tokens, estimated_tokens)
+                break
 
             # Check if we need to continue (if there are pending tool results)
             if not chat_log.unresponded_tool_results:
@@ -1585,12 +1607,19 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 [],
                 False,
             )
-        if FINAL_RESPONSE_ARG in arguments and _declares_final_response(function_tool):
-            # Not passed to functions that declare it. Remove it from a copy:
-            # tool_args is also the chat log's record of the call, and the
-            # caller reads final_response from it after execution.
-            arguments = arguments.copy()
-            arguments.pop(FINAL_RESPONSE_ARG)
+        if (
+            function_tool["function"]["type"] == "script"
+            and _declares_final_response(function_tool)
+            and "_function_result" in arguments
+        ):
+            # An opted-in script reports success through _function_result,
+            # so the model must not preset it. Filtered into a new dict so the
+            # chat history keeps the call as the model made it.
+            arguments = {
+                key: value
+                for key, value in arguments.items()
+                if key != "_function_result"
+            }
         function_config = function_tool["function"]
         if function_config["type"] in CONTEXT_MANAGEMENT_FUNCTION_NAMES:
             function_config = {
@@ -1690,7 +1719,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     data=result_data,
                 ),
                 media_parts,
-                _result_succeeded(function_config["type"], result),
+                _result_succeeded(function_config, result),
             )
         except Exception as err:  # pylint: disable=broad-except
             return (
