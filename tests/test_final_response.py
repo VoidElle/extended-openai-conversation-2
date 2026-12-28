@@ -571,6 +571,28 @@ async def test_recall_in_same_batch_falls_back():
     assert chat_log.content[-1].content == "Done."
 
 
+async def test_recall_in_earlier_batch_disables_final_response_for_the_turn():
+    browse = _browse_function()
+    chat_log, create, execute = await _run(
+        [
+            _tool_call_chunks(
+                {"snapshot_id": "snapshot-1", "page": 1},
+                tool_name="browse_recalled_context",
+            ),
+            _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."}),
+            _text_chunks("Done."),
+        ],
+        [{"success": True}],
+        function_tools=[BROWSE_TOOL, FUNCTION_TOOL],
+        functions_by_type={"browse_recalled_context": browse},
+    )
+
+    browse.execute.assert_awaited_once()
+    execute.assert_awaited_once()
+    assert create.await_count == 3
+    assert chat_log.content[-1].content == "Done."
+
+
 def _recalled_memory(index: int) -> EmbeddingMemoryMatch:
     """Return an archived memory large enough to span its own recall page."""
     record = EmbeddingMemoryRecord(
@@ -585,12 +607,21 @@ def _recalled_memory(index: int) -> EmbeddingMemoryMatch:
     return EmbeddingMemoryMatch(record=record, score=1.0 - index / 100)
 
 
-async def test_embedding_recall_and_paginated_browse_with_final_response():
-    """Real turn-start retrieval and snapshot paging keep working.
-
-    The turn recalls archived memories, the model reads page 2 of the recall
-    snapshot, then ends the turn with an opted-in call.
-    """
+@pytest.mark.parametrize(
+    ("memory_count", "browse_first", "expected_requests", "expected_reply"),
+    [
+        # The model reads page 2, then calls the opted-in function
+        (3, True, 3, "Done."),
+        # The model calls the opted-in function with page 2 still unread
+        (3, False, 2, "Done."),
+        # Everything recalled is already in the request
+        (1, False, 1, "Set to 20 C."),
+    ],
+)
+async def test_embedding_recall_with_final_response(
+    memory_count, browse_first, expected_requests, expected_reply
+):
+    """Real turn-start retrieval disables the shortcut only if it has more pages."""
     entity = _make_entity()
     entity.entry.entry_id = "endpoint-1"
     entity.entry.data = {CONF_EMBEDDINGS: {CONF_EMBEDDINGS_MODEL: "embedding-model"}}
@@ -610,7 +641,7 @@ async def test_embedding_recall_and_paginated_browse_with_final_response():
     memory_store = MagicMock()
     memory_store.async_has_memories = AsyncMock(return_value=True)
     memory_store.async_search = AsyncMock(
-        return_value=[_recalled_memory(index) for index in range(3)]
+        return_value=[_recalled_memory(index) for index in range(memory_count)]
     )
     chat_log = conversation.ChatLog(_make_hass(), "conversation-1")
     chat_log.async_add_user_content(
@@ -630,7 +661,7 @@ async def test_embedding_recall_and_paginated_browse_with_final_response():
     def _create(*args: object, **kwargs: object) -> AsyncIterator[SimpleNamespace]:
         request = json.dumps(kwargs["messages"])
         requests.append(request)
-        if len(requests) == 1:
+        if browse_first and len(requests) == 1:
             match = re.search(r'snapshot_id\\?": ?\\?"([^"\\]+)', request)
             assert match is not None, "turn-start recall offers no snapshot"
             snapshot_ids.append(match.group(1))
@@ -640,9 +671,11 @@ async def test_embedding_recall_and_paginated_browse_with_final_response():
                     tool_name="browse_recalled_context",
                 )
             )
-        return _stream(
-            _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."})
-        )
+        if len(requests) == 1 + browse_first:
+            return _stream(
+                _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."})
+            )
+        return _stream(_text_chunks("Done."))
 
     native = MagicMock()
     native.execute = AsyncMock(return_value=[{"success": True}])
@@ -675,10 +708,16 @@ async def test_embedding_recall_and_paginated_browse_with_final_response():
         )
 
     # Embedding retrieval placed the recalled memory in the first request
-    assert len(requests) == 2
     assert "Recalled context:" in requests[0]
     assert "record-0" in requests[0]
-    assert '\\"total_pages\\": 2' in requests[0]
+    total_pages = 2 if memory_count == 3 else 1
+    assert f'\\"total_pages\\": {total_pages}' in requests[0]
+    native.execute.assert_awaited_once()
+    assert len(requests) == expected_requests
+    assert chat_log.content[-1].content == expected_reply
+    if not browse_first:
+        return
+
     # The real browse function returned page 2 of the snapshot
     browse_results = [
         content
@@ -690,8 +729,7 @@ async def test_embedding_recall_and_paginated_browse_with_final_response():
     page_2 = _tool_result_data(browse_results[0])["result"]
     assert page_2["current_page"] == 2
     assert [memory["record_id"] for memory in page_2["memories"]] == ["record-2"]
-    # The shortcut ended the turn without discarding the snapshot
-    assert chat_log.content[-1].content == "Set to 20 C."
+    # The snapshot can still be browsed after the turn
     page = entity.entry.runtime_data.recall_snapshots.browse(
         RecallSnapshotScope(agent_id="agent-1", conversation_id="conversation-1"),
         snapshot_ids[0],

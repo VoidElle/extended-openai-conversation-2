@@ -1280,6 +1280,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
 
         # To prevent infinite loops, we limit the number of iterations
         token_usage = _RequestTokenUsage()
+        context_function_called = False
         for n_requests in range(MAX_TOOL_ITERATIONS):
             # Update tool_choice based on function call count
             # -1 means unlimited function calls
@@ -1386,9 +1387,14 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             # Execute the tool calls. If every call has a final_response and
             # succeeds, those replies become the answer and the follow-up
             # request is skipped. Disabled for structured output, which the
-            # replies would bypass.
+            # replies would bypass, and when automatic recall has more pages,
+            # which the model may still want to read.
             final_responses: list[str] = []
-            use_final_responses = bool(pending_tool_calls) and structure is None
+            use_final_responses = (
+                bool(pending_tool_calls)
+                and structure is None
+                and (recall_result is None or recall_result["total_pages"] <= 1)
+            )
             for tool_input in pending_tool_calls:
                 error_reporting = self.subentry.data.get(
                     CONF_TOOL_ERROR_REPORTING, DEFAULT_TOOL_ERROR_REPORTING
@@ -1418,6 +1424,11 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     use_final_responses = False
                     continue
 
+                if function_tool["function"]["type"] in (
+                    CONTEXT_MANAGEMENT_FUNCTION_NAMES
+                ):
+                    context_function_called = True
+
                 final_response = (
                     _pop_final_response(tool_input)
                     if _declares_final_response(function_tool)
@@ -1443,6 +1454,11 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     use_final_responses = False
                 else:
                     final_responses.append(final_response)
+
+            # The model may still be looking things up: once it has called a
+            # context function, the rest of the turn uses normal requests.
+            if context_function_called:
+                use_final_responses = False
 
             if use_final_responses:
                 _LOGGER.debug(

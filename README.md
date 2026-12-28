@@ -383,8 +383,16 @@ To enable this feature, add the following property under
 ```yaml
 final_response:
   type: string
-  description: Short reply for the user
+  description: >-
+    Short reply for the user. Only set it if this call fully completes the
+    request. Omit it if you still need to call other functions, look something
+    up or check the result.
 ```
+
+The assistant decides on each call whether to include the reply. Leaving it out
+keeps the normal behaviour. This decision is made before the action runs, so
+keep the description above, or similar wording, to avoid replies that end the
+request too early.
 
 This feature is disabled by default. Only enable it for functions whose result
 the assistant does not need to read, because the reply is written before the
@@ -406,6 +414,8 @@ normal.
 - Not supported for delayed actions or AI Tasks using structured output.
 - When several functions are called together, all must support this feature
   and report success.
+- Not used while answering a message if the assistant has searched or browsed
+  archived context, or if automatic retrieval has more pages available.
 - By default, Home Assistant does not wait for service calls to finish. To
   enable this behaviour, set `blocking: true` in the native function
   configuration.
