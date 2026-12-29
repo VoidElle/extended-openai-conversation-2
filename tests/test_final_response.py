@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+import itertools
 import json
 import re
 from types import SimpleNamespace
@@ -20,6 +21,8 @@ from custom_components.extended_openai_conversation.const import (
     CONF_EMBEDDINGS,
     CONF_EMBEDDINGS_MODEL,
     CONF_MAX_TOKENS,
+    CONF_TOOL_RESULT_PAGE_TOKENS,
+    CONF_TOOL_RESULT_PAGINATION,
     CONTEXT_TRUNCATE_STRATEGY_RETRIEVE,
     CONTEXT_TRUNCATE_STRATEGY_RETRIEVE_COMPACT,
 )
@@ -34,12 +37,16 @@ from custom_components.extended_openai_conversation.entity import (
     FINAL_RESPONSE_ARG,
     ExtendedOpenAIBaseLLMEntity,
     _declares_final_response,
+    _make_tool_result_content,
     _pop_final_response,
     _RequestTokenUsage,
     _result_succeeded,
     _tool_result_data,
 )
 from custom_components.extended_openai_conversation.functions import get_function
+from custom_components.extended_openai_conversation.functions.tool_result import (
+    build_browse_tool_result_function_tool,
+)
 from custom_components.extended_openai_conversation.runtime import OpenAIServiceRuntime
 from homeassistant.components import conversation
 from homeassistant.helpers import llm
@@ -178,6 +185,10 @@ def _chunk(
     )
 
 
+# Providers give every tool call its own ID
+_call_ids = itertools.count()
+
+
 def _tool_call_chunks(
     *calls: dict, tool_name: str = "execute_services"
 ) -> list[SimpleNamespace]:
@@ -191,7 +202,7 @@ def _tool_call_chunks(
     deltas = [
         SimpleNamespace(
             index=index,
-            id=f"call_{index}",
+            id=f"call_{next(_call_ids)}",
             function=SimpleNamespace(name=name, arguments=json.dumps(arguments)),
             extra_content=None,
             model_extra=None,
@@ -258,6 +269,7 @@ async def _run(
     function_tools: list[dict] | None = None,
     functions_by_type: dict[str, MagicMock] | None = None,
     entity: ExtendedOpenAIBaseLLMEntity | None = None,
+    chat_log: conversation.ChatLog | None = None,
     **handle_kwargs: object,
 ) -> tuple[conversation.ChatLog, AsyncMock, AsyncMock]:
     """Run the chat loop with scripted LLM responses and a fake function.
@@ -266,7 +278,7 @@ async def _run(
     functions_by_type overrides it for the given function types.
     """
     entity = entity or _make_entity()
-    chat_log = _make_chat_log()
+    chat_log = chat_log or _make_chat_log()
     create = AsyncMock(side_effect=[_stream(chunks) for chunks in responses])
     function = MagicMock()
     function.execute = AsyncMock(side_effect=function_results)
@@ -591,6 +603,194 @@ async def test_recall_in_earlier_batch_disables_final_response_for_the_turn():
     execute.assert_awaited_once()
     assert create.await_count == 3
     assert chat_log.content[-1].content == "Done."
+
+
+LARGE_RESULT = {"success": True, "data": "x" * 8000}
+
+
+def _is_paginated(content: conversation.ToolResultContent) -> bool:
+    result = _tool_result_data(content)["result"]
+    return isinstance(result, dict) and result.get("tool_result_snapshot") is True
+
+
+def _tool_results(
+    chat_log: conversation.ChatLog,
+) -> list[conversation.ToolResultContent]:
+    return [
+        content
+        for content in chat_log.content
+        if isinstance(content, conversation.ToolResultContent)
+    ]
+
+
+async def test_own_paginated_result_disables_final_response():
+    """The function providing final_response returns an oversized result."""
+    entity = _make_entity()
+    entity.subentry.data = {CONF_TOOL_RESULT_PAGE_TOKENS: 400}
+    chat_log, create, _ = await _run(
+        [
+            _tool_call_chunks({FINAL_RESPONSE_ARG: "All set."}, tool_name="run_script"),
+            _text_chunks("Done."),
+        ],
+        LARGE_RESULT,
+        function_tools=[SCRIPT_TOOL],
+        entity=entity,
+    )
+
+    assert [_is_paginated(result) for result in _tool_results(chat_log)] == [True]
+    assert create.await_count == 2
+    assert chat_log.content[-1].content == "Done."
+    assert "All set." not in [
+        content.content
+        for content in chat_log.content
+        if isinstance(content, conversation.AssistantContent)
+    ]
+
+
+async def test_earlier_paginated_result_disables_final_response_for_the_turn():
+    """The model acts before reading the other pages of an earlier result."""
+    entity = _make_entity()
+    entity.subentry.data = {CONF_TOOL_RESULT_PAGE_TOKENS: 400}
+    chat_log, create, _ = await _run(
+        [
+            _tool_call_chunks({}, tool_name="run_script"),
+            _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."}),
+            _text_chunks("Done."),
+        ],
+        LARGE_RESULT,
+        [{"success": True}],
+        function_tools=[PLAIN_TOOL, FUNCTION_TOOL],
+        entity=entity,
+    )
+
+    assert _is_paginated(_tool_results(chat_log)[0])
+    assert create.await_count == 3
+    assert chat_log.content[-1].content == "Done."
+
+
+async def test_paginated_result_from_previous_turn_keeps_final_response():
+    """Pagination only affects the turn it happened in."""
+    entity = _make_entity()
+    entity.subentry.data = {CONF_TOOL_RESULT_PAGE_TOKENS: 400}
+    chat_log = _make_chat_log()
+    old_call = llm.ToolInput(
+        id="old_call", tool_name="run_script", tool_args={}, external=True
+    )
+    chat_log.async_add_assistant_content_without_tools(
+        conversation.AssistantContent(
+            agent_id=entity.entity_id, content=None, tool_calls=[old_call]
+        )
+    )
+    chat_log.async_add_assistant_content_without_tools(
+        _make_tool_result_content(
+            entity.entity_id, old_call.id, old_call.tool_name, {"result": LARGE_RESULT}
+        )
+    )
+    chat_log.async_add_assistant_content_without_tools(
+        conversation.AssistantContent(agent_id=entity.entity_id, content="Listed.")
+    )
+    chat_log.async_add_user_content(conversation.UserContent(content="heating to 20"))
+
+    chat_log, create, _ = await _run(
+        [_tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."})],
+        [{"success": True}],
+        entity=entity,
+        chat_log=chat_log,
+    )
+
+    assert [_is_paginated(result) for result in _tool_results(chat_log)] == [
+        True,
+        False,
+    ]
+    assert create.await_count == 1
+    assert chat_log.content[-1].content == "Set to 20 C."
+
+
+async def test_compacted_paginated_result_still_disables_final_response():
+    """Mid-turn compaction removes the paginated results, not the protection."""
+    entity = _make_entity()
+    entity.subentry.data = {
+        CONF_TOOL_RESULT_PAGE_TOKENS: 400,
+        CONF_CONTEXT_TRUNCATE_STRATEGY: "compact",
+        CONF_CONTEXT_THRESHOLD: 3000,
+        CONF_MAX_TOKENS: 100,
+    }
+    with patch.object(
+        ExtendedOpenAIBaseLLMEntity,
+        "_summarize_compaction_groups",
+        new=AsyncMock(return_value=("Summary:", "devices listed")),
+    ) as summarize:
+        chat_log, create, _ = await _run(
+            [
+                _tool_call_chunks(*[{}] * 5, tool_name="run_script"),
+                # Large arguments push the request over the threshold
+                _tool_call_chunks({"note": "y" * 10000}, tool_name="run_script"),
+                _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."}),
+                _text_chunks("Done."),
+            ],
+            *[LARGE_RESULT] * 5,
+            "Success",
+            [{"success": True}],
+            function_tools=[PLAIN_TOOL, FUNCTION_TOOL],
+            entity=entity,
+        )
+
+    summarize.assert_awaited()
+    assert not any(_is_paginated(result) for result in _tool_results(chat_log))
+    assert create.await_count == 4
+    assert chat_log.content[-1].content == "Done."
+
+
+async def test_browsed_tool_result_disables_final_response_for_the_turn():
+    """Browsing a result paginated in an earlier turn counts for this turn."""
+    browse = MagicMock()
+    browse.execute = AsyncMock(
+        return_value={
+            "tool_result_snapshot": True,
+            "snapshot_id": "snapshot-1",
+            "current_page": 2,
+            "total_pages": 3,
+            "content": "...",
+        }
+    )
+    chat_log, create, _ = await _run(
+        [
+            _tool_call_chunks(
+                {"snapshot_id": "snapshot-1", "page": 2},
+                tool_name="browse_tool_result",
+            ),
+            _tool_call_chunks({"list": [], FINAL_RESPONSE_ARG: "Set to 20 C."}),
+            _text_chunks("Done."),
+        ],
+        [{"success": True}],
+        function_tools=[
+            build_browse_tool_result_function_tool("entry-1", "agent-1"),
+            FUNCTION_TOOL,
+        ],
+        functions_by_type={"browse_tool_result": browse},
+    )
+
+    browse.execute.assert_awaited_once()
+    assert create.await_count == 3
+    assert chat_log.content[-1].content == "Done."
+
+
+async def test_large_result_without_pagination_keeps_final_response():
+    """With pagination turned off, the whole result is in the history."""
+    entity = _make_entity()
+    entity.subentry.data = {
+        CONF_TOOL_RESULT_PAGE_TOKENS: 400,
+        CONF_TOOL_RESULT_PAGINATION: False,
+    }
+    chat_log, create, _ = await _run(
+        [_tool_call_chunks({FINAL_RESPONSE_ARG: "All set."}, tool_name="run_script")],
+        LARGE_RESULT,
+        function_tools=[SCRIPT_TOOL],
+        entity=entity,
+    )
+
+    assert create.await_count == 1
+    assert chat_log.content[-1].content == "All set."
 
 
 def _recalled_memory(index: int) -> EmbeddingMemoryMatch:

@@ -1116,9 +1116,11 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 automatic_snapshot_id = snapshot_id
 
         _refresh_recall_result()
+        tool_result_paginated = False
 
         async def _build_request_messages() -> list[ChatCompletionMessageParam]:
             """Build messages again after history has potentially changed."""
+            nonlocal tool_result_paginated
             bounded_recall_result, tool_result_overrides = (
                 _bound_active_recalled_context(
                     chat_log.content,
@@ -1186,7 +1188,10 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                         )
                     ),
                 )
-                for index, content in enumerate(chat_log.content):
+                in_current_turn = True
+                for index, content in reversed(list(enumerate(chat_log.content))):
+                    if isinstance(content, conversation.UserContent):
+                        in_current_turn = False
                     if not isinstance(content, conversation.ToolResultContent):
                         continue
                     request_call_id = (
@@ -1195,6 +1200,8 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                         else content.tool_call_id
                     )
                     if request_call_id in replacements:
+                        if in_current_turn:
+                            tool_result_paginated = True
                         chat_log.content[index] = _make_tool_result_content(
                             content.agent_id,
                             content.tool_call_id,
@@ -1455,9 +1462,14 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 else:
                     final_responses.append(final_response)
 
+            # Update messages for the next tool-call iteration. This also
+            # paginates oversized tool results.
+            messages = await _build_request_messages()
+
             # The model may still be looking things up: once it has called a
-            # context function, the rest of the turn uses normal requests.
-            if context_function_called:
+            # context function or a tool result has been paginated, the rest of
+            # the turn uses normal requests.
+            if context_function_called or tool_result_paginated:
                 use_final_responses = False
 
             if use_final_responses:
@@ -1465,17 +1477,13 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     "All tool calls succeeded with a final_response. "
                     "Skipping the follow-up request"
                 )
+                reply = " ".join(final_responses)
                 chat_log.async_add_assistant_content_without_tools(
                     conversation.AssistantContent(
-                        agent_id=self.entity_id,
-                        content=" ".join(final_responses),
+                        agent_id=self.entity_id, content=reply
                     )
                 )
-
-            # Update messages for the next tool-call iteration.
-            messages = await _build_request_messages()
-
-            if use_final_responses:
+                messages.append({"role": "assistant", "content": reply})
                 # No follow-up request reports usage for the tool results and
                 # the reply, so estimate it for the compaction check below.
                 estimated_tokens = _estimate_serialized_tokens(

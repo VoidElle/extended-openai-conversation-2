@@ -415,7 +415,8 @@ normal.
 - When several functions are called together, all must support this feature
   and report success.
 - Not used while answering a message if the assistant has searched or browsed
-  archived context, or if automatic retrieval has more pages available.
+  archived context, if automatic retrieval has more pages available, or if a
+  function result was too large and had to be paginated.
 - By default, Home Assistant does not wait for service calls to finish. To
   enable this behaviour, set `blocking: true` in the native function
   configuration.
